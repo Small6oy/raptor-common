@@ -4,6 +4,7 @@
  * pin a card's model needs
  */
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +22,7 @@
 static char root[64];
 static char dir_img[128], pat_cards[128], log_path[128];
 static char log_text[4096];
+static rss_model_file_t m = {.fd = -1}; /* the last resolve() */
 
 static void write_file(const char *path, const char *text)
 {
@@ -71,14 +73,15 @@ static void teardown(void *arg)
     char cmd[128];
 
     (void)arg;
+    rss_model_close(&m);
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);
     if (system(cmd) != 0)
         fprintf(stderr, "could not remove %s\n", root);
 }
 
-/* rss_model_resolve() over the test folders, its log kept in log_text */
-static int resolve(const char *model, rss_model_search_t search, const char *sha, char *out,
-                   size_t size)
+/* rss_model_resolve() over the test folders into m (the last one's descriptor
+ * closed first), its log kept in log_text */
+static int resolve(const char *model, rss_model_search_t search, const char *sha)
 {
     FILE *f;
     size_t n = 0;
@@ -86,7 +89,8 @@ static int resolve(const char *model, rss_model_search_t search, const char *sha
 
     unlink(log_path);
     rss_log_init("test", RSS_LOG_INFO, RSS_LOG_TARGET_FILE, log_path);
-    ret = rss_model_resolve(model, search, sha, dir_img, pat_cards, out, size);
+    rss_model_close(&m);
+    ret = rss_model_resolve(model, search, sha, dir_img, pat_cards, &m);
     rss_log_init("test", RSS_LOG_INFO, RSS_LOG_TARGET_STDERR, NULL);
     f = fopen(log_path, "r");
     if (f) {
@@ -104,6 +108,46 @@ static int count(const char *haystack, const char *needle)
     for (const char *p = strstr(haystack, needle); p; p = strstr(p + 1, needle))
         n++;
     return n;
+}
+
+/* the text of the file at path (up to 63 bytes), "" if it cannot be read */
+static const char *slurp(const char *path)
+{
+    static char text[64];
+    size_t n = 0;
+    FILE *f = fopen(path, "r");
+
+    if (f) {
+        n = fread(text, 1, sizeof(text) - 1, f);
+        fclose(f);
+    }
+    text[n] = '\0';
+    return text;
+}
+
+/* m loads through its descriptor (a checked model), or by its path */
+#define ASSERT_LOADS_FD()                                                                          \
+    do {                                                                                           \
+        char fdp[32];                                                                              \
+        ASSERT(m.fd >= 0);                                                                         \
+        snprintf(fdp, sizeof(fdp), "/proc/self/fd/%d", m.fd);                                      \
+        ASSERT_STR_EQ(fdp, m.load);                                                                \
+        ASSERT_STR_EQ(slurp(m.path), slurp(m.load));                                               \
+    } while (0)
+#define ASSERT_LOADS_PATH()                                                                        \
+    do {                                                                                           \
+        ASSERT_EQ(-1, m.fd);                                                                       \
+        ASSERT_STR_EQ(m.path, m.load);                                                             \
+    } while (0)
+
+/* the lowest free descriptor: unchanged across a call that leaks none */
+static int lowest_fd(void)
+{
+    int fd = dup(0);
+
+    if (fd >= 0)
+        close(fd);
+    return fd;
 }
 
 static int sha_hex(const char *hex, const void *data, size_t len)
@@ -193,26 +237,28 @@ TEST model_search_values(void)
 
 TEST model_path_as_it_is(void)
 {
-    char want[256], out[256];
+    char want[256];
 
     snprintf(want, sizeof(want), "%s/img/both.bin", root);
-    ASSERT_EQ(0, resolve(want, RSS_MODEL_SEARCH_IMAGE, NULL, out, sizeof(out)));
-    ASSERT_STR_EQ(want, out);
+    ASSERT_EQ(0, resolve(want, RSS_MODEL_SEARCH_IMAGE, NULL));
+    ASSERT_STR_EQ(want, m.path);
+    ASSERT_LOADS_PATH();
     /* a path the config names on a card is the config's choice: no search, no pin needed */
     snprintf(want, sizeof(want), "%s/mnt/mmcblk0p1/models/card.bin", root);
-    ASSERT_EQ(0, resolve(want, RSS_MODEL_SEARCH_IMAGE, "", out, sizeof(out)));
-    ASSERT_STR_EQ(want, out);
+    ASSERT_EQ(0, resolve(want, RSS_MODEL_SEARCH_IMAGE, ""));
+    ASSERT_STR_EQ(want, m.path);
+    ASSERT_LOADS_PATH();
     PASS();
 }
 
 /* a file name alone is the image's */
 TEST model_name_alone_is_the_image(void)
 {
-    char want[256], out[256];
+    char want[256];
 
     snprintf(want, sizeof(want), "%s/img/img.bin", root);
-    ASSERT_EQ(0, resolve("img.bin", RSS_MODEL_SEARCH_IMAGE, NULL, out, sizeof(out)));
-    ASSERT_STR_EQ(want, out);
+    ASSERT_EQ(0, resolve("img.bin", RSS_MODEL_SEARCH_IMAGE, NULL));
+    ASSERT_STR_EQ(want, m.path);
     PASS();
 }
 
@@ -220,85 +266,80 @@ TEST model_name_alone_is_the_image(void)
  * path, not even when model_sha256 names the card's file */
 TEST model_default_never_searches_a_card(void)
 {
-    char out[256] = "";
-
-    ASSERT_EQ(-1, resolve("card.bin", RSS_MODEL_SEARCH_IMAGE, NULL, out, sizeof(out)));
+    ASSERT_EQ(-1, resolve("card.bin", RSS_MODEL_SEARCH_IMAGE, NULL));
     ASSERT_EQ(1, count(log_text, "searched only with [rai] model_search = card"));
     ASSERT_EQ(0, count(log_text, "mmcblk0p1"));
-    ASSERT_EQ(
-        -1, resolve("/usr/share/models/card.bin", RSS_MODEL_SEARCH_IMAGE, NULL, out, sizeof(out)));
-    ASSERT_EQ(-1, resolve("card.bin", RSS_MODEL_SEARCH_IMAGE, SHA_CARD, out, sizeof(out)));
+    ASSERT_EQ(-1, resolve("/usr/share/models/card.bin", RSS_MODEL_SEARCH_IMAGE, NULL));
+    ASSERT_EQ(-1, resolve("card.bin", RSS_MODEL_SEARCH_IMAGE, SHA_CARD));
     ASSERT_EQ(0, count(log_text, "mmcblk0p1"));
-    ASSERT_STR_EQ("", out);
+    ASSERT_STR_EQ("", m.path);
     PASS();
 }
 
 /* model_search = card: a card's model with the matching SHA-256 loads */
 TEST model_card_with_its_hash(void)
 {
-    char want[256], out[256];
+    char want[256];
 
     snprintf(want, sizeof(want), "%s/mnt/mmcblk0p1/models/card.bin", root);
-    ASSERT_EQ(0, resolve("card.bin", RSS_MODEL_SEARCH_CARD, SHA_CARD, out, sizeof(out)));
-    ASSERT_STR_EQ(want, out);
+    ASSERT_EQ(0, resolve("card.bin", RSS_MODEL_SEARCH_CARD, SHA_CARD));
+    ASSERT_STR_EQ(want, m.path);
+    ASSERT_LOADS_FD();
     ASSERT_EQ(1, count(log_text, "found on a card (SHA-256 checked)"));
     /* the default path's model, missing from the image, found on a card; hex in capitals */
     ASSERT_EQ(0, resolve("/usr/share/models/card.bin", RSS_MODEL_SEARCH_CARD,
-                         "BE97D165168E7DA30E1B469F954FA78B40467347128822FD7F2B7431AC0BA891", out,
-                         sizeof(out)));
-    ASSERT_STR_EQ(want, out);
+                         "BE97D165168E7DA30E1B469F954FA78B40467347128822FD7F2B7431AC0BA891"));
+    ASSERT_STR_EQ(want, m.path);
     /* a card that came up under another device name */
-    ASSERT_EQ(0, resolve("/mnt/mmcblk1p1/models/card.bin", RSS_MODEL_SEARCH_CARD, SHA_CARD, out,
-                         sizeof(out)));
-    ASSERT_STR_EQ(want, out);
+    ASSERT_EQ(0, resolve("/mnt/mmcblk1p1/models/card.bin", RSS_MODEL_SEARCH_CARD, SHA_CARD));
+    ASSERT_STR_EQ(want, m.path);
     PASS();
 }
 
 /* model_search = card without model_sha256: a card's model is refused */
 TEST model_card_without_a_hash_refused(void)
 {
-    char out[256] = "";
-
-    ASSERT_EQ(-1, resolve("card.bin", RSS_MODEL_SEARCH_CARD, NULL, out, sizeof(out)));
+    ASSERT_EQ(-1, resolve("card.bin", RSS_MODEL_SEARCH_CARD, NULL));
     ASSERT_EQ(1, count(log_text, "loads only with [motion] model_sha256"));
-    ASSERT_EQ(-1, resolve("card.bin", RSS_MODEL_SEARCH_CARD, "", out, sizeof(out)));
-    ASSERT_STR_EQ("", out);
+    ASSERT_EQ(-1, resolve("card.bin", RSS_MODEL_SEARCH_CARD, ""));
+    ASSERT_STR_EQ("", m.path);
     PASS();
 }
 
 /* a SHA-256 that does not match is refused: on a card, under card-any, in the image */
 TEST model_hash_mismatch_refused(void)
 {
-    char out[256] = "";
-
-    ASSERT_EQ(-1, resolve("card.bin", RSS_MODEL_SEARCH_CARD, SHA_OTHER, out, sizeof(out)));
+    ASSERT_EQ(-1, resolve("card.bin", RSS_MODEL_SEARCH_CARD, SHA_OTHER));
     ASSERT_EQ(1, count(log_text, "has SHA-256 " SHA_CARD ", not [motion] model_sha256: refused"));
-    ASSERT_EQ(-1, resolve("card.bin", RSS_MODEL_SEARCH_CARD, SHA_IMAGE, out, sizeof(out)));
-    ASSERT_EQ(-1, resolve("card.bin", RSS_MODEL_SEARCH_CARD_ANY, SHA_OTHER, out, sizeof(out)));
+    ASSERT_EQ(-1, resolve("card.bin", RSS_MODEL_SEARCH_CARD, SHA_IMAGE));
+    ASSERT_EQ(-1, resolve("card.bin", RSS_MODEL_SEARCH_CARD_ANY, SHA_OTHER));
     ASSERT_EQ(1, count(log_text, "refused"));
-    ASSERT_EQ(-1, resolve("img.bin", RSS_MODEL_SEARCH_IMAGE, SHA_CARD, out, sizeof(out)));
+    ASSERT_EQ(-1, resolve("img.bin", RSS_MODEL_SEARCH_IMAGE, SHA_CARD));
     ASSERT_EQ(1, count(log_text, "refused"));
-    ASSERT_STR_EQ("", out);
-    /* and the image's model with its own SHA-256 loads */
-    ASSERT_EQ(0, resolve("img.bin", RSS_MODEL_SEARCH_IMAGE, SHA_IMAGE, out, sizeof(out)));
+    ASSERT_STR_EQ("", m.path);
+    /* and the image's model with its own SHA-256 loads, through the descriptor checked */
+    ASSERT_EQ(0, resolve("img.bin", RSS_MODEL_SEARCH_IMAGE, SHA_IMAGE));
+    ASSERT_LOADS_FD();
     PASS();
 }
 
 /* model_search = card-any: a card's model loads unchecked, with a warning every load */
 TEST model_card_any_warns(void)
 {
-    char want[256], out[256];
+    char want[256];
 
     snprintf(want, sizeof(want), "%s/mnt/mmcblk0p1/models/card.bin", root);
     for (int i = 0; i < 2; i++) {
-        ASSERT_EQ(0, resolve("card.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL, out, sizeof(out)));
-        ASSERT_STR_EQ(want, out);
+        ASSERT_EQ(0, resolve("card.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL));
+        ASSERT_STR_EQ(want, m.path);
+        ASSERT_LOADS_FD();
         ASSERT_EQ(1, count(log_text, "[WARN "));
         ASSERT_EQ(1,
                   count(log_text, "loads unchecked from a card ([rai] model_search = card-any)"));
     }
     /* no warning when it does not come from a card */
-    ASSERT_EQ(0, resolve("img.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL, out, sizeof(out)));
+    ASSERT_EQ(0, resolve("img.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL));
+    ASSERT_LOADS_PATH();
     ASSERT_EQ(0, count(log_text, "[WARN "));
     PASS();
 }
@@ -307,22 +348,21 @@ TEST model_card_any_warns(void)
  * the image's first, then a card's, when a card is allowed */
 TEST model_pin_picks_the_matching_copy(void)
 {
-    char want[256], out[256] = "";
+    char want[256];
 
     snprintf(want, sizeof(want), "%s/mnt/mmcblk0p1/models/both.bin", root);
-    ASSERT_EQ(0, resolve("both.bin", RSS_MODEL_SEARCH_CARD, SHA_CARD, out, sizeof(out)));
-    ASSERT_STR_EQ(want, out);
+    ASSERT_EQ(0, resolve("both.bin", RSS_MODEL_SEARCH_CARD, SHA_CARD));
+    ASSERT_STR_EQ(want, m.path);
     ASSERT_EQ(1, count(log_text, "has SHA-256 " SHA_IMAGE));
     snprintf(want, sizeof(want), "%s/img/both.bin", root);
-    ASSERT_EQ(0, resolve("both.bin", RSS_MODEL_SEARCH_CARD, SHA_IMAGE, out, sizeof(out)));
-    ASSERT_STR_EQ(want, out);
+    ASSERT_EQ(0, resolve("both.bin", RSS_MODEL_SEARCH_CARD, SHA_IMAGE));
+    ASSERT_STR_EQ(want, m.path);
     ASSERT_EQ(0, count(log_text, "[WARN "));
     /* no card allowed: the image's copy is refused and no card is read */
-    out[0] = '\0';
-    ASSERT_EQ(-1, resolve("both.bin", RSS_MODEL_SEARCH_IMAGE, SHA_CARD, out, sizeof(out)));
+    ASSERT_EQ(-1, resolve("both.bin", RSS_MODEL_SEARCH_IMAGE, SHA_CARD));
     ASSERT_EQ(1, count(log_text, "no copy matches [motion] model_sha256"));
     ASSERT_EQ(0, count(log_text, "mmcblk0p1"));
-    ASSERT_STR_EQ("", out);
+    ASSERT_STR_EQ("", m.path);
     PASS();
 }
 
@@ -330,92 +370,148 @@ TEST model_pin_picks_the_matching_copy(void)
  * not a FIFO, not over the size cap (a sparse file here) */
 TEST model_card_regular_files_only(void)
 {
-    char p[256], t[256], out[256] = "";
+    char p[256], t[256];
     FILE *f;
 
     snprintf(p, sizeof(p), "%s/mnt/mmcblk0p1/models/link.bin", root);
     snprintf(t, sizeof(t), "%s/img/img.bin", root);
     ASSERT_EQ(0, symlink(t, p));
-    ASSERT_EQ(-1, resolve("link.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL, out, sizeof(out)));
-    ASSERT_EQ(-1, resolve("link.bin", RSS_MODEL_SEARCH_CARD, SHA_IMAGE, out, sizeof(out)));
+    ASSERT_EQ(-1, resolve("link.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL));
+    ASSERT_EQ(-1, resolve("link.bin", RSS_MODEL_SEARCH_CARD, SHA_IMAGE));
     ASSERT_EQ(1, count(log_text, "nor a file of its name in"));
     snprintf(p, sizeof(p), "%s/mnt/mmcblk0p1/models/fifo.bin", root);
     ASSERT_EQ(0, mkfifo(p, 0644));
-    ASSERT_EQ(-1, resolve("fifo.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL, out, sizeof(out)));
+    ASSERT_EQ(-1, resolve("fifo.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL));
     snprintf(p, sizeof(p), "%s/mnt/mmcblk0p1/models/big.bin", root);
     f = fopen(p, "w");
     ASSERT(f != NULL);
     ASSERT_EQ(0, ftruncate(fileno(f), RSS_MODEL_MAX_BYTES + 1));
     fclose(f);
-    ASSERT_EQ(-1, resolve("big.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL, out, sizeof(out)));
-    ASSERT_STR_EQ("", out);
+    ASSERT_EQ(-1, resolve("big.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL));
+    ASSERT_STR_EQ("", m.path);
     /* a configured path over the cap loads as configured, but is not hashed */
-    ASSERT_EQ(0, resolve(p, RSS_MODEL_SEARCH_IMAGE, NULL, out, sizeof(out)));
-    ASSERT_EQ(-1, resolve(p, RSS_MODEL_SEARCH_IMAGE, SHA_CARD, out, sizeof(out)));
+    ASSERT_EQ(0, resolve(p, RSS_MODEL_SEARCH_IMAGE, NULL));
+    ASSERT_EQ(-1, resolve(p, RSS_MODEL_SEARCH_IMAGE, SHA_CARD));
     ASSERT_EQ(1, count(log_text, "is over 64 MiB: refused"));
     /* nor is a FIFO the config names opened to be hashed */
     snprintf(p, sizeof(p), "%s/mnt/mmcblk0p1/models/fifo.bin", root);
-    ASSERT_EQ(-1, resolve(p, RSS_MODEL_SEARCH_IMAGE, SHA_CARD, out, sizeof(out)));
+    ASSERT_EQ(-1, resolve(p, RSS_MODEL_SEARCH_IMAGE, SHA_CARD));
     PASS();
 }
 
 /* with a card allowed, the image's model still comes first */
 TEST model_image_before_card(void)
 {
-    char want[256], out[256];
+    char want[256];
 
     snprintf(want, sizeof(want), "%s/img/both.bin", root);
-    ASSERT_EQ(0, resolve("both.bin", RSS_MODEL_SEARCH_CARD, NULL, out, sizeof(out)));
-    ASSERT_STR_EQ(want, out);
+    ASSERT_EQ(0, resolve("both.bin", RSS_MODEL_SEARCH_CARD, NULL));
+    ASSERT_STR_EQ(want, m.path);
+    ASSERT_LOADS_PATH();
     ASSERT_EQ(0, count(log_text, "[WARN "));
     PASS();
 }
 
 TEST model_not_found(void)
 {
-    char out[256] = "";
-
-    ASSERT_EQ(-1, resolve("/usr/share/models/gone.bin", RSS_MODEL_SEARCH_CARD, SHA_CARD, out,
-                          sizeof(out)));
+    ASSERT_EQ(-1, resolve("/usr/share/models/gone.bin", RSS_MODEL_SEARCH_CARD, SHA_CARD));
     ASSERT_EQ(1, count(log_text, "nor a file of its name in"));
-    ASSERT_EQ(-1, resolve("", RSS_MODEL_SEARCH_CARD, NULL, out, sizeof(out)));
-    ASSERT_EQ(-1, resolve("/usr/share/models/", RSS_MODEL_SEARCH_CARD, NULL, out, sizeof(out)));
+    ASSERT_EQ(-1, resolve("", RSS_MODEL_SEARCH_CARD, NULL));
+    ASSERT_EQ(-1, resolve("/usr/share/models/", RSS_MODEL_SEARCH_CARD, NULL));
     /* a folder of the model's name is not a model */
-    ASSERT_EQ(-1, resolve("dir.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL, out, sizeof(out)));
-    ASSERT_STR_EQ("", out);
+    ASSERT_EQ(-1, resolve("dir.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL));
+    ASSERT_STR_EQ("", m.path);
     PASS();
 }
 
 /* a name with glob characters matches nothing but itself */
 TEST model_no_wildcards(void)
 {
-    char out[256];
-
-    ASSERT_EQ(-1, resolve("*.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL, out, sizeof(out)));
-    ASSERT_EQ(-1, resolve("/x/c?rd.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL, out, sizeof(out)));
+    ASSERT_EQ(-1, resolve("*.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL));
+    ASSERT_EQ(-1, resolve("/x/c?rd.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL));
     PASS();
 }
 
 /* a model_sha256 that is not 64 hex digits loads nothing */
 TEST model_bad_hash_value(void)
 {
-    char out[256];
-
-    ASSERT_EQ(-1, resolve("img.bin", RSS_MODEL_SEARCH_IMAGE, "abc", out, sizeof(out)));
+    ASSERT_EQ(-1, resolve("img.bin", RSS_MODEL_SEARCH_IMAGE, "abc"));
     ASSERT_EQ(1, count(log_text, "not 64 hex digits"));
     ASSERT_EQ(-1, resolve("img.bin", RSS_MODEL_SEARCH_IMAGE,
-                          "g3397f974212c6104128d9e9cf9d5804cb02b9cadb156aabc1f2f6265f77b08b", out,
-                          sizeof(out)));
-    ASSERT_EQ(-1, resolve("img.bin", RSS_MODEL_SEARCH_IMAGE, SHA_IMAGE "0", out, sizeof(out)));
+                          "g3397f974212c6104128d9e9cf9d5804cb02b9cadb156aabc1f2f6265f77b08b"));
+    ASSERT_EQ(-1, resolve("img.bin", RSS_MODEL_SEARCH_IMAGE, SHA_IMAGE "0"));
     PASS();
 }
 
 /* a path longer than the HAL's model_path is refused, not cut short */
 TEST model_too_long(void)
 {
-    char out[8];
+    char name[241], p[512];
 
-    ASSERT_EQ(-1, resolve("img.bin", RSS_MODEL_SEARCH_IMAGE, NULL, out, sizeof(out)));
+    memset(name, 'm', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    snprintf(p, sizeof(p), "%s/%s", dir_img, name);
+    write_file(p, "image model");
+    ASSERT(strlen(p) >= sizeof(m.path));
+    ASSERT_EQ(-1, resolve(name, RSS_MODEL_SEARCH_IMAGE, NULL));
+    ASSERT_EQ(1, count(log_text, "too long"));
+    ASSERT_STR_EQ("", m.path);
+    ASSERT_EQ(-1, m.fd);
+    PASS();
+}
+
+/*
+ * A card's file replaced after its check (a new file renamed over it, or the
+ * old one removed and written again) is not what load opens: the engine reads
+ * the file that was hashed, under model_sha256 and under card-any alike.
+ */
+TEST model_card_swapped_after_check(void)
+{
+    static const rss_model_search_t how[2] = {RSS_MODEL_SEARCH_CARD, RSS_MODEL_SEARCH_CARD_ANY};
+    char card[256], tmp[256];
+
+    snprintf(card, sizeof(card), "%s/mnt/mmcblk0p1/models/card.bin", root);
+    snprintf(tmp, sizeof(tmp), "%s/mnt/mmcblk0p1/models/new.tmp", root);
+    for (int i = 0; i < 2; i++) {
+        write_file(card, "card model");
+        ASSERT_EQ(0, resolve("card.bin", how[i], i == 0 ? SHA_CARD : NULL));
+        ASSERT_LOADS_FD();
+        /* renamed over it */
+        write_file(tmp, "other model");
+        ASSERT_EQ(0, rename(tmp, card));
+        ASSERT_STR_EQ("other model", slurp(card));
+        ASSERT_STR_EQ("card model", slurp(m.load));
+        /* removed and written again */
+        ASSERT_EQ(0, unlink(card));
+        write_file(card, "third model");
+        ASSERT_STR_EQ("card model", slurp(m.load));
+        /* closed after the load: the descriptor is gone */
+        int fd = m.fd;
+        rss_model_close(&m);
+        ASSERT_EQ(-1, m.fd);
+        ASSERT_EQ(-1, fcntl(fd, F_GETFD));
+    }
+    PASS();
+}
+
+/* a refused or missed model, and a copy refused before the one that loads, leave no
+ * descriptor open */
+TEST model_no_descriptor_leaks(void)
+{
+    int low = lowest_fd();
+
+    ASSERT_EQ(-1, resolve("card.bin", RSS_MODEL_SEARCH_CARD, SHA_OTHER));
+    ASSERT_EQ(-1, m.fd);
+    ASSERT_EQ(-1, resolve("img.bin", RSS_MODEL_SEARCH_IMAGE, SHA_CARD));
+    ASSERT_EQ(-1, resolve("gone.bin", RSS_MODEL_SEARCH_CARD_ANY, NULL));
+    ASSERT_EQ(-1, resolve("card.bin", RSS_MODEL_SEARCH_CARD, NULL));
+    ASSERT_EQ(low, lowest_fd());
+    /* both.bin: the image's copy refused, the card's loads; one descriptor, then none */
+    ASSERT_EQ(0, resolve("both.bin", RSS_MODEL_SEARCH_CARD, SHA_CARD));
+    ASSERT(m.fd >= 0);
+    rss_model_close(&m);
+    ASSERT_EQ(low, lowest_fd());
+    rss_model_close(&m); /* twice is harmless */
     PASS();
 }
 
@@ -440,6 +536,8 @@ SUITE(model_find_suite)
     RUN_TEST(model_no_wildcards);
     RUN_TEST(model_bad_hash_value);
     RUN_TEST(model_too_long);
+    RUN_TEST(model_card_swapped_after_check);
+    RUN_TEST(model_no_descriptor_leaks);
     SET_SETUP(NULL, NULL);
     SET_TEARDOWN(NULL, NULL);
 }

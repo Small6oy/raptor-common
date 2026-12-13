@@ -43,6 +43,22 @@ typedef enum {
 int rss_model_search_parse(const char *s, rss_model_search_t *out);
 
 /*
+ * The model a daemon loads. path is where it was found: for logs, status and
+ * the files beside it (its model.conf). load is the name the engine opens:
+ * for a checked model (model_sha256 set, or a card's file) /proc/self/fd/<fd>,
+ * the descriptor it was checked on, so a file put in its place after the check
+ * is not what loads; otherwise path, and fd is -1. The daemon loads in-process
+ * (the name is its own descriptor) and calls rss_model_close() once it will
+ * not load the model again (after the load, or at exit for a daemon that
+ * reloads it). load fits the HAL's model_path.
+ */
+typedef struct {
+    char path[256];
+    char load[256];
+    int fd;
+} rss_model_file_t;
+
+/*
  * The model to load: model resolved (a file name alone in image_dir); else,
  * when search allows a card, a file of its name in the folders card_dirs (a
  * glob pattern) matches, in their order: a regular file itself, not a
@@ -51,11 +67,12 @@ int rss_model_search_parse(const char *s, rss_model_search_t *out);
  * files whose SHA-256 matches loads, the configured one first; when not, the
  * configured file loads as it is, and a card's only under
  * RSS_MODEL_SEARCH_CARD_ANY, with a warning. Logs where the model was found
- * and every refusal with its reason. Writes the path to out and returns 0, or
- * returns -1 (also when the path does not fit in out).
+ * and every refusal with its reason. Fills out and returns 0, or returns -1
+ * with out->path and out->load empty and out->fd -1 (also when the path does
+ * not fit in out->path).
  */
 int rss_model_resolve(const char *model, rss_model_search_t search, const char *sha256,
-                      const char *image_dir, const char *card_dirs, char *out, size_t size);
+                      const char *image_dir, const char *card_dirs, rss_model_file_t *out);
 
 /*
  * rss_model_resolve() with the configuration's keys: [motion] model
@@ -63,7 +80,10 @@ int rss_model_resolve(const char *model, rss_model_search_t search, const char *
  * three is logged and taken as image) and [motion] model_sha256, in the
  * image's and the cards' folders above. The one call a daemon makes.
  */
-int rss_model_find(rss_config_t *cfg, char *out, size_t size);
+int rss_model_find(rss_config_t *cfg, rss_model_file_t *out);
+
+/* Close the descriptor a found model holds, if any (after the engine's load) */
+void rss_model_close(rss_model_file_t *m);
 
 /* SHA-256 of the file at path into out (32 bytes); 0, or -1 if it cannot be read */
 int rss_model_sha256_file(const char *path, uint8_t out[32]);

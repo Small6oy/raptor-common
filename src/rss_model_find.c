@@ -147,19 +147,15 @@ static const char *hash_error(int e)
 }
 
 /*
- * SHA-256 of the regular file at path, read from the one descriptor it opens:
- * never a FIFO or a device (O_NONBLOCK keeps the open from waiting on one),
- * never over RSS_MODEL_MAX_BYTES, and with nofollow not through a symlink.
+ * Open the regular file at path as a model: never a FIFO or a device
+ * (O_NONBLOCK keeps the open from waiting on one), never over
+ * RSS_MODEL_MAX_BYTES, and with nofollow not through a symlink. The
+ * descriptor in *fd_out, or a HASH_ error.
  */
-static int hash_path(const char *path, bool nofollow, uint8_t out[32])
+static int open_model(const char *path, bool nofollow, int *fd_out)
 {
-    enum { CHUNK = 64 * 1024 };
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0));
     struct stat sb;
-    sha256_ctx_t c;
-    uint8_t *buf;
-    ssize_t n;
-    int ret = HASH_OK;
 
     if (fd < 0)
         return errno == ELOOP ? HASH_NOT_FILE : HASH_READ;
@@ -171,11 +167,24 @@ static int hash_path(const char *path, bool nofollow, uint8_t out[32])
         close(fd);
         return HASH_TOO_BIG;
     }
+    *fd_out = fd;
+    return HASH_OK;
+}
+
+/* SHA-256 of what fd reads, from its start; the offset is left at the start */
+static int hash_fd(int fd, uint8_t out[32])
+{
+    enum { CHUNK = 64 * 1024 };
+    sha256_ctx_t c;
+    uint8_t *buf;
+    ssize_t n;
+    int ret = HASH_OK;
+
+    if (lseek(fd, 0, SEEK_SET) != 0)
+        return HASH_READ;
     buf = malloc(CHUNK);
-    if (!buf) {
-        close(fd);
+    if (!buf)
         return HASH_NOMEM;
-    }
     sha256_init(&c);
     while ((n = read(fd, buf, CHUNK)) != 0) {
         if (n < 0 && errno == EINTR)
@@ -189,8 +198,21 @@ static int hash_path(const char *path, bool nofollow, uint8_t out[32])
     if (ret == HASH_OK)
         sha256_final(&c, out);
     free(buf);
-    close(fd);
+    if (ret == HASH_OK && lseek(fd, 0, SEEK_SET) != 0)
+        ret = HASH_READ;
     return ret;
+}
+
+/* SHA-256 of the regular file at path, read from the one descriptor it opens */
+static int hash_path(const char *path, bool nofollow, uint8_t out[32])
+{
+    int fd, e = open_model(path, nofollow, &fd);
+
+    if (e != HASH_OK)
+        return e;
+    e = hash_fd(fd, out);
+    close(fd);
+    return e;
 }
 
 int rss_model_sha256_file(const char *path, uint8_t out[32])
@@ -244,37 +266,55 @@ static int parse_sha256(const char *s, uint8_t out[32])
 }
 
 /*
- * Whether the file at path matches the pin: 1, or 0 with the reason logged.
- * nofollow for a card's file.
+ * Whether the file at path matches the pin: 1 with the descriptor it was
+ * hashed from in *fd_out (the caller's to close), or 0 with the reason
+ * logged. nofollow for a card's file.
  */
-static int matches(const char *path, bool nofollow, const uint8_t want[32])
+static int matches(const char *path, bool nofollow, const uint8_t want[32], int *fd_out)
 {
     uint8_t got[32];
     char hex[65];
-    int e = hash_path(path, nofollow, got);
+    int fd, e = open_model(path, nofollow, &fd);
 
+    if (e == HASH_OK) {
+        e = hash_fd(fd, got);
+        if (e != HASH_OK)
+            close(fd);
+    }
     if (e != HASH_OK) {
         RSS_WARN("model: model %s %s: refused", path, hash_error(e));
         return 0;
     }
     if (memcmp(got, want, sizeof(got)) != 0) {
+        close(fd);
         for (int i = 0; i < 32; i++)
             snprintf(hex + 2 * i, 3, "%02x", got[i]);
         RSS_WARN("model: model %s has SHA-256 %s, not [motion] model_sha256: refused", path, hex);
         return 0;
     }
+    *fd_out = fd;
     return 1;
 }
 
+void rss_model_close(rss_model_file_t *m)
+{
+    if (m->fd >= 0)
+        close(m->fd);
+    m->fd = -1;
+}
+
 int rss_model_resolve(const char *model, rss_model_search_t search, const char *sha256,
-                      const char *image_dir, const char *card_dirs, char *out, size_t size)
+                      const char *image_dir, const char *card_dirs, rss_model_file_t *out)
 {
     const char *name = strrchr(model, '/');
     bool pin = sha256 && *sha256;
     bool seen = false, on_card = false, found = false;
     uint8_t want[32];
     char path[512];
+    int fd = -1;
 
+    memset(out, 0, sizeof(*out));
+    out->fd = -1;
     name = name ? name + 1 : model;
     if (!*name) {
         RSS_WARN("model: [motion] model \"%s\" names no file: detection off", model);
@@ -294,7 +334,7 @@ int rss_model_resolve(const char *model, rss_model_search_t search, const char *
     }
     if (is_file(path)) {
         seen = true;
-        found = !pin || matches(path, false, want);
+        found = !pin || matches(path, false, want, &fd);
     }
 
     /* a card, when the config allows one; glob characters in the name: only as it is */
@@ -312,7 +352,7 @@ int rss_model_resolve(const char *model, rss_model_search_t search, const char *
                     continue;
                 seen = true;
                 if (pin) {
-                    if (!matches(p, true, want))
+                    if (!matches(p, true, want, &fd))
                         continue;
                 } else if (search != RSS_MODEL_SEARCH_CARD_ANY) {
                     RSS_WARN("model: model %s found on a card at %s; "
@@ -323,6 +363,13 @@ int rss_model_resolve(const char *model, rss_model_search_t search, const char *
                              model, p);
                     break;
                 } else {
+                    /* unchecked, but the file that loads is still the one checked here */
+                    int e = open_model(p, true, &fd);
+
+                    if (e != HASH_OK) {
+                        RSS_WARN("model: model %s %s: refused", p, hash_error(e));
+                        continue;
+                    }
                     RSS_WARN("model: model %s loads unchecked from "
                              "a card ([rai] model_search = "
                              "card-any): whoever can write to %s, "
@@ -353,10 +400,20 @@ int rss_model_resolve(const char *model, rss_model_search_t search, const char *
                      model);
         return -1;
     }
-    if ((size_t)snprintf(out, size, "%s", path) >= size) {
+    /* a checked model (a hash, or a card's file) loads through the descriptor it was
+     * checked on, so a file put in its place since is not what loads */
+    if ((size_t)snprintf(out->path, sizeof(out->path), "%s", path) >= sizeof(out->path)) {
         RSS_WARN("model: model path %s is too long: detection off", path);
+        if (fd >= 0)
+            close(fd);
+        out->path[0] = '\0';
         return -1;
     }
+    if (fd >= 0)
+        snprintf(out->load, sizeof(out->load), "/proc/self/fd/%d", fd);
+    else
+        memcpy(out->load, out->path, sizeof(out->load));
+    out->fd = fd;
     if (on_card)
         RSS_INFO("model: model %s: loading %s, found on a card%s", model, path,
                  pin ? " (SHA-256 checked)" : "");
@@ -365,7 +422,7 @@ int rss_model_resolve(const char *model, rss_model_search_t search, const char *
     return 0;
 }
 
-int rss_model_find(rss_config_t *cfg, char *out, size_t size)
+int rss_model_find(rss_config_t *cfg, rss_model_file_t *out)
 {
     const char *model = rss_config_get_str(cfg, "motion", "model", RSS_MODEL_DEFAULT);
     const char *search_s = rss_config_get_str(cfg, "rai", "model_search", "image");
@@ -380,5 +437,5 @@ int rss_model_find(rss_config_t *cfg, char *out, size_t size)
         search = RSS_MODEL_SEARCH_IMAGE;
     }
     return rss_model_resolve(model, search, rss_config_get_str(cfg, "motion", "model_sha256", ""),
-                             RSS_MODEL_IMAGE_DIR, RSS_MODEL_CARD_DIRS, out, size);
+                             RSS_MODEL_IMAGE_DIR, RSS_MODEL_CARD_DIRS, out);
 }
